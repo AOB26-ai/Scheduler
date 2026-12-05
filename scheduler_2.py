@@ -1,13 +1,13 @@
 """
 Daily Sales Summary Emailer for Nairobi Retail Shop
-Reads sales.csv, computes metrics, sends HTML email via Gmail SMTP.
-Logs every run to run_log.txt.
+Reads sales.csv, computes metrics, sends HTML email via Gmail SMTP with retries,
+and logs runs to run_log.txt and detailed errors to app_errors.log.
 """
 
 import csv
+import logging
 import os
 import smtplib
-import sys
 import time
 import traceback
 from collections import defaultdict
@@ -45,6 +45,13 @@ RESTOCK_LEVELS = {
 BASE_DIR = Path(__file__).parent
 CSV_PATH = BASE_DIR / "sales.csv"
 LOG_PATH = BASE_DIR / "run_log.txt"
+ERROR_LOG_PATH = BASE_DIR / "app_errors.log"
+
+logging.basicConfig(
+    filename=str(ERROR_LOG_PATH),
+    level=logging.ERROR,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
 
 
 def log_run(status: str, rows_processed: int, error_msg: str = "") -> None:
@@ -54,7 +61,6 @@ def log_run(status: str, rows_processed: int, error_msg: str = "") -> None:
     time_str = now.strftime("%H:%M:%S")
     line = f"{date_str} {time_str} | {status.upper():7} | rows={rows_processed}"
     if error_msg:
-        # Keep log line clean; truncate long errors
         clean = error_msg.replace("\n", " ")[:120]
         line += f" | {clean}"
     line += "\n"
@@ -208,16 +214,24 @@ def build_html(metrics: dict, rows: list[dict]) -> str:
     return html
 
 
-def send_email(html_body: str, metrics: dict) -> None:
-    """Send the HTML summary via Gmail SMTP."""
+def send_email(
+    html_body: str,
+    metrics: dict,
+    max_retries: int = 3,
+    timeout: int = 30,
+) -> None:
+    """Send the HTML summary via Gmail SMTP with timeout and exponential backoff."""
     if not all([EMAIL_USER, EMAIL_PASSWORD, TO_EMAIL]):
         raise ValueError(
-            "Missing EMAIL_USER, EMAIL_PASSWORD or TO_EMAIL in .env file. "
+            "Missing EMAIL_ADDRESS, GMAIL_APP_PASSWORD, or TO_EMAIL in .env file. "
             "Copy .env.example to .env and fill in your Gmail App Password."
         )
 
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Daily Sales Summary – KES {metrics['total_revenue']:,.0f} | {datetime.now().strftime('%d %b %Y')}"
+    msg["Subject"] = (
+        f"Daily Sales Summary – KES {metrics['total_revenue']:,.0f} | "
+        f"{datetime.now().strftime('%d %b %Y')}"
+    )
     msg["From"] = EMAIL_USER
     msg["To"] = TO_EMAIL
 
@@ -231,20 +245,40 @@ def send_email(html_body: str, metrics: dict) -> None:
     msg.attach(MIMEText(plain, "plain"))
     msg.attach(MIMEText(html_body, "html"))
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(EMAIL_USER, EMAIL_PASSWORD)
-        server.sendmail(EMAIL_USER, TO_EMAIL, msg.as_string())
+    for attempt in range(max_retries):
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=timeout) as server:
+                server.login(EMAIL_USER, EMAIL_PASSWORD)
+                server.sendmail(EMAIL_USER, TO_EMAIL, msg.as_string())
+            print(f"✅ Email sent successfully to {TO_EMAIL}")
+            return
+        except (smtplib.SMTPException, TimeoutError, OSError) as err:
+            logging.error(
+                "SMTP attempt %d/%d failed | recipient=%s | revenue=%.2f | error=%s",
+                attempt + 1,
+                max_retries,
+                TO_EMAIL,
+                metrics["total_revenue"],
+                err,
+            )
+            if attempt < max_retries - 1:
+                wait = 2 ** attempt  # 1s, 2s, 4s
+                print(f"Transient SMTP error. Retrying in {wait}s...")
+                time.sleep(wait)
+            else:
+                raise RuntimeError(
+                    f"Failed to send email after {max_retries} attempts: {err}"
+                ) from err
 
-    print(f"✅ Email sent successfully to {TO_EMAIL}")
 
-
-def main():
+def run_job(csv_path: Path = CSV_PATH) -> None:
+    """Execute one full report generation and email delivery cycle."""
     rows_processed = 0
     try:
         print("Reading sales data...")
-        rows = read_sales(CSV_PATH)
+        rows = read_sales(csv_path)
         rows_processed = len(rows)
-        print(f"Loaded {rows_processed} rows from {CSV_PATH.name}")
+        print(f"Loaded {rows_processed} rows from {csv_path.name}")
 
         print("Calculating metrics...")
         metrics = compute_metrics(rows)
@@ -256,34 +290,50 @@ def main():
 
         html = build_html(metrics, rows)
 
-        # Preview always generated
         print("\n--- HTML Email Preview (first 400 chars) ---")
         print(html[:400] + "...\n")
 
         try:
             send_email(html, metrics)
-            # Full success only if email also sent
             log_run("SUCCESS", rows_processed)
         except Exception as email_err:
-            # Metrics calculated fine; email failed (common with dummy creds)
-            print(f"⚠️  Email send failed: {email_err}")
             out = BASE_DIR / "preview_email.html"
             out.write_text(html, encoding="utf-8")
+            logging.error(
+                "Email delivery failed after report generation | rows=%d | error=%s",
+                rows_processed,
+                email_err,
+            )
+            print(f"⚠️  Email send failed: {email_err}")
             print(f"   Preview saved to {out}")
-            # Still log as SUCCESS for the report generation part,
-            # but note the email issue. For production use real credentials.
-            log_run("SUCCESS", rows_processed, f"email_failed: {type(email_err).__name__}")
+            log_run("PARTIAL", rows_processed, f"email_failed: {type(email_err).__name__}")
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {e}"
+        logging.error(
+            "Pipeline failed | rows=%d | error=%s",
+            rows_processed,
+            error_msg,
+        )
         print(f"❌ Script failed: {error_msg}")
         traceback.print_exc()
         log_run("ERROR", rows_processed, error_msg)
         raise
 
 
-schedule.every().day.at("18:00").do(main)
+def main(run_once: bool = True) -> None:
+    """Run immediately once, and optionally loop on the 18:00 daily schedule."""
+    run_job()
+    if run_once:
+        return
+
+    schedule.clear()
+    schedule.every().day.at("18:00").do(run_job)
+    print("Scheduler active: daily run at 18:00. Press Ctrl+C to stop.")
+    while True:
+        schedule.run_pending()
+        time.sleep(30)
 
 
 if __name__ == "__main__":
-    main()
+    main(run_once=True)
